@@ -40,19 +40,33 @@ FORMAT:
 
 
 class FlurryPilot:
-    def __init__(self, tools: Tools, model: str = "qwen2.5:7b", max_steps: int = 8):
+    def __init__(self, tools: Tools, model: str = "qwen2.5:7b",
+                 max_steps: int = 8, memory=None):          # ← memory param added
         self.tools = tools
         self.model = model
         self.max_steps = max_steps
-        self.options = {"temperature": 0.0, "seed": 42}  # reproducible
+        self.memory = memory
+        self.options = {"temperature": 0.0, "seed": 42}
 
     def run(self, question: str, verbose: bool = True) -> dict:
-        messages = [{"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": f"Question: {question}"}]
+        messages = [{"role": "system", "content": SYSTEM}]
+
+        # --- MEMORY: inject similar past Q->SQL as hints ---
+        if self.memory:
+            similar = self.memory.recall_similar(question)
+            if similar:
+                hint = "Similar past questions and the SQL that worked:\n" + \
+                    "\n".join(f'- Q: "{q}" -> SQL: {s}' for q, s in similar)
+                messages.append({"role": "user", "content": hint})
+                if verbose:
+                    print(f"  💡 recalled {len(similar)} past example(s)")
+
+        messages.append({"role": "user", "content": f"Question: {question}"})
         trace = []
         corrections = 0
         last_error = False
-        seen_sql = set()          # track queries to detect repeats
+        last_good_sql = None
+        seen_sql = set()
 
         for step in range(self.max_steps):
             resp = ollama.chat(model=self.model, messages=messages,
@@ -76,12 +90,15 @@ class FlurryPilot:
                 print(f"\n  step {step+1} | thought: {thought[:80]}")
                 print(f"           | action: {act}  input: {str(inp)[:80]}")
 
+            # --- final answer: learn from the last good SQL, then return ---
             if act == "final_answer":
+                if self.memory and last_good_sql:
+                    self.memory.remember(question, last_good_sql)
                 trace.append({"step": step+1, "action": act, "answer": inp})
                 return {"answer": inp, "trace": trace, "steps": step+1,
                         "corrections": corrections}
 
-            # --- code-level repeat breaker: refuse a query already tried ---
+            # --- code-level repeat breaker ---
             if act in ("run_sql", "validate_sql"):
                 norm = " ".join(str(inp).split()).lower()
                 if norm in seen_sql:
@@ -98,6 +115,7 @@ class FlurryPilot:
                     continue
                 seen_sql.add(norm)
 
+            # --- dispatch tool (sets obs) ---
             if act == "inspect_schema":
                 obs = self.tools.inspect_schema()
             elif act == "validate_sql":
@@ -106,6 +124,10 @@ class FlurryPilot:
                 obs = self.tools.run_sql(inp)
             else:
                 obs = f"Unknown action '{act}'. Use inspect_schema, validate_sql, run_sql, or final_answer."
+
+            # --- capture last successful SQL (AFTER obs is set) ---
+            if act == "run_sql" and obs.startswith("OK"):
+                last_good_sql = inp
 
             last_error = obs.strip().startswith(("ERROR:", "INVALID:", "REPEAT:"))
 

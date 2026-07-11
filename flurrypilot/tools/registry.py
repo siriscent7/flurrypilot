@@ -1,4 +1,5 @@
 from flurrypilot.bridge.flurry import FlurryBridge
+from flurrypilot.tools.guardrail import check_read_only
 
 
 class Tools:
@@ -6,7 +7,6 @@ class Tools:
         self.bridge = bridge
 
     def inspect_schema(self) -> str:
-        """Ground the LLM: list tables and their columns (via a sample query)."""
         out = []
         for table, csv in self.bridge.tables.items():
             r = self.bridge.run_sql(f"SELECT * FROM {table}")
@@ -15,6 +15,9 @@ class Tools:
         return "\n".join(out)
 
     def run_sql(self, sql: str) -> str:
+        allowed, reason = check_read_only(sql)      # ← guardrail
+        if not allowed:
+            return f"BLOCKED: {reason}"
         r = self.bridge.run_sql(sql)
         if not r.ok:
             return f"ERROR: {r.error}"
