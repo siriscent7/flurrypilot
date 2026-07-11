@@ -6,16 +6,36 @@ SYSTEM = """You are FlurryPilot, an agent that answers questions about data by \
 querying a SQL engine. You work step by step using tools.
 
 AVAILABLE TOOLS:
-- inspect_schema()            : list tables and their columns. Call this FIRST.
-- validate_sql(sql)           : check SQL syntax without running it.
-- run_sql(sql)                : execute SQL and get results.
+- inspect_schema()   : list tables and their columns. Call this FIRST.
+- validate_sql(sql)  : check SQL syntax WITHOUT running it (cheap pre-check).
+- run_sql(sql)       : execute SQL and get results.
 
-RULES:
-- Always inspect_schema first so you use real column names.
+ENGINE LIMITATIONS (this SQL engine is minimal):
+- HAVING is NOT supported.
+- Subqueries (SELECT inside SELECT / FROM (SELECT ...)) are NOT supported.
+- To answer "how many" or "more than N per group" questions, run exactly:
+    SELECT <group_col>, COUNT(*) AS n FROM <table> GROUP BY <group_col>
+  then read the 'n' values from the results and filter/interpret them YOURSELF.
+
+SELF-CORRECTION (important):
+- If an observation starts with "ERROR:" or "INVALID:", the query FAILED. Read \
+the message, diagnose it, and change your approach.
+  * "No such column in row: X" -> wrong column name; inspect_schema and fix it.
+  * "...('HAVING')" -> remove HAVING; use the COUNT(*) AS n pattern above.
+  * "unexpected token SELECT" -> remove the subquery; use a single flat query.
+- NEVER send the same query twice. If a query failed, your next query MUST be \
+different.
+
+ANSWERING:
+- Before final_answer, you MUST have a successful run_sql result that INCLUDES \
+the numbers your answer depends on (e.g. a COUNT(*) column). Do NOT guess counts.
+- For final_answer, "input" is the ACTUAL answer in plain English \
+(e.g. "Only San Jose has more than one user (2 users)"), NOT a SQL query.
+
+FORMAT:
 - Respond with ONE json object per step, nothing else:
-  {"thought": "...", "action": "inspect_schema|validate_sql|run_sql|final_answer", "input": "<sql or empty>"}
-- Use "final_answer" as the action when you have the answer; put the answer in "input".
-- Write standard SQL (SELECT ... FROM <table> ...). Only SELECT queries.
+  {"thought": "...", "action": "inspect_schema|validate_sql|run_sql|final_answer", "input": "<sql or answer>"}
+- Only write SELECT queries.
 """
 
 
@@ -30,6 +50,9 @@ class FlurryPilot:
         messages = [{"role": "system", "content": SYSTEM},
                     {"role": "user", "content": f"Question: {question}"}]
         trace = []
+        corrections = 0
+        last_error = False
+        seen_sql = set()          # track queries to detect repeats
 
         for step in range(self.max_steps):
             resp = ollama.chat(model=self.model, messages=messages,
@@ -38,7 +61,6 @@ class FlurryPilot:
             try:
                 action = json.loads(content)
             except json.JSONDecodeError:
-                # nudge the model back to JSON
                 messages.append({"role": "user",
                                  "content": "Respond with ONE valid JSON object only."})
                 continue
@@ -46,15 +68,36 @@ class FlurryPilot:
             thought = action.get("thought", "")
             act = action.get("action", "")
             inp = action.get("input", "")
+
+            if last_error and act in ("run_sql", "inspect_schema", "validate_sql"):
+                corrections += 1
+
             if verbose:
                 print(f"\n  step {step+1} | thought: {thought[:80]}")
                 print(f"           | action: {act}  input: {str(inp)[:80]}")
 
             if act == "final_answer":
-                trace.append({"step": step+1, "thought": thought, "action": act, "answer": inp})
-                return {"answer": inp, "trace": trace, "steps": step+1}
+                trace.append({"step": step+1, "action": act, "answer": inp})
+                return {"answer": inp, "trace": trace, "steps": step+1,
+                        "corrections": corrections}
 
-            # dispatch the tool
+            # --- code-level repeat breaker: refuse a query already tried ---
+            if act in ("run_sql", "validate_sql"):
+                norm = " ".join(str(inp).split()).lower()
+                if norm in seen_sql:
+                    obs = ("REPEAT: you already tried this exact query and it did "
+                           "not help. Try a DIFFERENT query (use the COUNT(*) AS n "
+                           "pattern) or give final_answer from a previous result.")
+                    last_error = True
+                    if verbose:
+                        print(f"           | observation: {obs[:110]}  🔁 REPEAT")
+                    trace.append({"step": step+1, "thought": thought, "action": act,
+                                  "input": inp, "observation": obs, "was_error": True})
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": f"Observation: {obs}"})
+                    continue
+                seen_sql.add(norm)
+
             if act == "inspect_schema":
                 obs = self.tools.inspect_schema()
             elif act == "validate_sql":
@@ -64,13 +107,16 @@ class FlurryPilot:
             else:
                 obs = f"Unknown action '{act}'. Use inspect_schema, validate_sql, run_sql, or final_answer."
 
+            last_error = obs.strip().startswith(("ERROR:", "INVALID:", "REPEAT:"))
+
             if verbose:
-                print(f"           | observation: {obs[:120]}")
+                flag = "  🔴 ERROR" if last_error else ""
+                print(f"           | observation: {obs[:110]}{flag}")
 
             trace.append({"step": step+1, "thought": thought, "action": act,
-                          "input": inp, "observation": obs})
-            # feed the observation back into the conversation
+                          "input": inp, "observation": obs, "was_error": last_error})
             messages.append({"role": "assistant", "content": content})
             messages.append({"role": "user", "content": f"Observation: {obs}"})
 
-        return {"answer": "(gave up: max steps reached)", "trace": trace, "steps": self.max_steps}
+        return {"answer": "(gave up: max steps reached)", "trace": trace,
+                "steps": self.max_steps, "corrections": corrections}
