@@ -95,7 +95,7 @@ cd flurry && ./gradlew installDist
 
 Then:
 ```bash
-git clone https://github.com/<your-username>/flurrypilot.git
+git clone https://github.com/siriscent7/flurrypilot.git
 cd flurrypilot
 python -m venv .venv && source .venv/bin/activate
 pip install -e .
